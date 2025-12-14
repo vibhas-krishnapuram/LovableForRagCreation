@@ -13,3 +13,4 @@ class RagListItem(BaseModel):
     rag_id: str
     rag_name: str 
     model: str 
+    role: str

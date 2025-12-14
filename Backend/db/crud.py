@@ -2,6 +2,7 @@ import shutil
 from db.models import *
 from db.database import *
 import os 
+from sqlalchemy.orm import Session
 
 BASE_DIR = "rag_data"
 CHROMA_DIR = "./chroma_data" 
@@ -37,10 +38,8 @@ def get_user_data(username: str):
     }
     else:
         return None
-def user_id_exists(user_id: str) -> bool:
-    session = SessionLocal()
-    user = session.query(User).filter(User.user_id == user_id).first() is not None
-    session.close()
+def user_id_exists(user_id: str, db: Session) -> bool:
+    user = db.query(User).filter(User.user_id == user_id).first() is not None
     return user
 
 
@@ -93,30 +92,60 @@ def insert_rag(rag_id: str, user_id: str, rag_name: str, model: str, key: str, d
     session = SessionLocal()
     rag = Rag_Table(rag_id=rag_id, user_id=user_id, rag_name=rag_name, model=model, key=key, documents=documents)
     session.add(rag)
+
+    rag_permissions = Rag_Access(rag_id=rag.rag_id, user_id=user_id, role="owner")
+    session.add(rag_permissions)
+    
     session.commit()
     session.refresh(rag)
+    session.refresh(rag_permissions)
+
     session.close()
     return rag
 
-def rag_exists(rag_id: str):
-    session = SessionLocal()
-    rag = session.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first() is not None
-    session.close()
+def get_access(db: Session, rag_id: str, user_id: str):
+    rag = db.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first()
+    if not rag:
+        return None
+    
+    if rag.user_id == user_id:
+        return "owner"
+
+    access = db.query(Rag_Access).filter(Rag_Access.rag_id == rag_id).first()
+    
+    return access.role if access else None
+
+#def set_access(db: Session, rag_id: str, share_user_id: str):
+
+
+def rag_exists(rag_id: str, db: Session):
+    rag = db.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first() is not None
     return rag
 
-def check_rag_owner(cur_user_id, rag_id: str):
-    with SessionLocal() as session:
-        rag = session.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first()
-        if rag is None:
-            return False
-        else:
-            return rag.user_id == cur_user_id
+def check_rag_owner(cur_user_id, rag_id: str, db: Session):
+    rag = db.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first()
+    if rag is None:
+        return False
+    else:
+        return rag.user_id == cur_user_id
 
-def get_rag_json(rag_id: str):
-    session = SessionLocal()
-    if rag_exists(rag_id):
-        rag = session.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first()
-        session.close()
+def get_user_role(cur_user_id, rag_id: str, db: Session):
+
+    rag_role = db.query(Rag_Table).filter(Rag_Table.rag_id == rag_id ,Rag_Table.user_id == cur_user_id).first()
+
+    if rag_role:
+        return "owner"
+
+    access = db.query(Rag_Access).filter(Rag_Access.user_id == cur_user_id, Rag_Access.rag_id == rag_id).first()
+    if access:
+        return access.role
+    else:
+        return None
+
+
+def get_rag_json(rag_id: str, db: Session):
+    if rag_exists(rag_id, db):
+        rag = db.query(Rag_Table).filter(Rag_Table.rag_id == rag_id).first()
         return {
         "user_id": rag.user_id,
         "RAG_name": rag.rag_name,
@@ -124,6 +153,7 @@ def get_rag_json(rag_id: str):
         "key": rag.key,
         "documents": rag.documents
     }
+
 
     else:
         return None

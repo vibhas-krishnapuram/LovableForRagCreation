@@ -5,7 +5,7 @@ import uuid
 import os 
 import json 
 
-
+from sqlalchemy import func
 from langchain_aws import ChatBedrock
 from langchain_chroma import Chroma
 from langchain_core.prompts import ChatPromptTemplate
@@ -28,19 +28,14 @@ async def create_RAG(RAG_name: str = Form(...),
                     Model: str = Form(...),
                     key: str = Form(...),
                     documents: list[UploadFile] = File(...),
-                    current_user_id: str = Depends(get_current_user_token)
+                    current_user_id: str = Depends(get_current_user_token),
+                    db_session: Session = Depends(get_db)
                     ):
     user_id = current_user_id
     
-    session = SessionLocal()
-    exists = session.query(User).filter(User.user_id == user_id).first() is not None
-    session.close()
-    
-    if not exists:
+    if not user_id_exists(user_id, db_session):
         raise HTTPException(status_code=404, detail="User_Id is not found")
 
-
-    
     rag_id = str(uuid.uuid4())
     
     rag_dir = os.path.join(BASE_DIR, user_id, rag_id)
@@ -73,6 +68,8 @@ async def create_RAG(RAG_name: str = Form(...),
     # Save metadata to rag_table
     insert_rag(rag_id, user_id, RAG_name, Model, encrypted_key, documents_json)
 
+    
+
     rag_metadata = {
         "user_id": user_id,
         "RAG_name": RAG_name,
@@ -92,23 +89,32 @@ async def query_rag(
     RAG_id: str,
     request: RAGQueryRequest,
     current_user_id: str = Depends(get_current_user_token),
+    db_session: Session = Depends(get_db)
 ):
     import time
     start_time = time.time()
     
     user_id = current_user_id
 
-    if not user_id_exists(user_id):
+    if not user_id_exists(user_id, db_session):
         raise HTTPException(status_code=404, detail="User_Id is not found")
 
-    if not rag_exists(RAG_id) or not check_rag_owner(user_id, RAG_id):
-        raise HTTPException(status_code=404, detail="RAG not found or does not belong to user")
+    if not rag_exists(RAG_id, db_session):
+        raise HTTPException(status_code=404, detail="RAG not found")
 
-    rag_info = get_rag_json(RAG_id)
+    user_role = get_user_role(user_id, RAG_id, db_session)
+
+    if user_role is None:
+        raise HTTPException(status_code=403, detail="You do not have permission to access this RAG")
+
+
+    rag_info = get_rag_json(RAG_id, db_session)
     query_text = request.query
     modelChosen = rag_info["Model"]
 
-    collection_name = f"{user_id}_{RAG_id}"
+    owner_id = rag_info["user_id"]
+
+    collection_name = f"{owner_id}_{RAG_id}"
 
     # Use cached DB instance
     db = get_cached_db(collection_name)
@@ -182,21 +188,28 @@ async def file_query_rag(
     query: str = Form(...),
     file: UploadFile = File(None),
     current_user_id: str = Depends(get_current_user_token),
+    db_session: Session = Depends(get_db)
     ):
     user_id = current_user_id
 
 
-    if not user_id_exists(user_id):
+    if not user_id_exists(user_id, db_session):
         raise HTTPException(status_code=404, detail="User_Id is not found")
 
-    if not rag_exists(RAG_id) or not check_rag_owner(user_id, RAG_id):
-        raise HTTPException(status_code=404, detail="RAG not found or does not belong to user")
+    if not rag_exists(RAG_id, db_session):
+        raise HTTPException(status_code=404, detail="RAG not found")
 
-    rag_info = get_rag_json(RAG_id)
+    user_role = get_user_role(user_id, RAG_id, db_session)
+
+    if user_role is None:
+        raise HTTPException(status_code=403, detail="You do not have permission to access this RAG")
+
+    rag_info = get_rag_json(RAG_id, db_session)
     modelChosen = rag_info["Model"]
 
+    owner_id = rag_info["user_id"]
 
-    collection_name = f"{user_id}_{RAG_id}"
+    collection_name = f"{owner_id}_{RAG_id}"
 
     embeddings = get_embeddings()
 
@@ -262,19 +275,22 @@ If the context doesn't contain relevant information, say so.
 async def add_documents_to_rag(
             RAG_id: str,
             new_documents: list[UploadFile] = File(...),
-            current_user_id = Depends(get_current_user_token)
+            current_user_id = Depends(get_current_user_token),
+            db_session: Session = Depends(get_db)
 ):
     user_id = current_user_id
 
-    #check token credentials 
-    if not user_id_exists(user_id):
-        raise HTTPException(status_code=404, detail="User_Id is not found")
+    user_role = get_user_role(user_id, RAG_id, db_session)
 
-    if not rag_exists(RAG_id) or not check_rag_owner(user_id, RAG_id):
-        raise HTTPException(status_code=404, detail="RAG not found or does not belong to user")
+    #check token credentials 
+    if not user_id_exists(user_id, db_session):
+        raise HTTPException(status_code=404, detail="User_Id is not found")
+    
+    if not rag_exists(RAG_id, db_session) or user_role == "viewer":
+        raise HTTPException(status_code=403, detail="permission not allowed")
     
     #load metadata
-    rag_info = get_rag_json(RAG_id)
+    rag_info = get_rag_json(RAG_id, db_session)
 
     #save uploaded files to disk
     rag_dir = os.path.join(BASE_DIR, user_id, RAG_id)
@@ -289,8 +305,11 @@ async def add_documents_to_rag(
             f.write(await file.read())
         new_saved_files.append(save_path)
     
+    rag_info = get_rag_json(RAG_id, db_session)
+    owner_id = rag_info["user_id"]
+    
     #Convert, Chunk, Embed, Save to Chroma
-    collection_name = f"{user_id}_{RAG_id}"
+    collection_name = f"{owner_id}_{RAG_id}"
 
     for file_path in new_saved_files:
         prep = PrepareFile(file_path)
@@ -303,17 +322,17 @@ async def add_documents_to_rag(
 
 
     #Update RAG DB with new documents and metadata
-    with SessionLocal() as session:
-        rag_row = session.query(Rag_Table).filter(Rag_Table.rag_id == RAG_id).first()
+    rag_row = db_session.query(Rag_Table).filter(Rag_Table.rag_id == RAG_id).first()
 
-        if rag_row.documents:
-            existing_docs = json.loads(rag_row.documents)
-        else:
-            existing_docs = []
-        updated_docs = list(set(existing_docs + new_saved_files))
+    if rag_row.documents:
+        existing_docs = json.loads(rag_row.documents)
+    else:
+        existing_docs = []
 
-        rag_row.documents = json.dumps(updated_docs)
-        session.commit()
+    updated_docs = list(set(existing_docs + new_saved_files))
+    rag_row.documents = json.dumps(updated_docs)
+
+    db_session.commit()
 
     return {
         "message": "Documents added successfully",
@@ -321,28 +340,56 @@ async def add_documents_to_rag(
         "total_documents": len(updated_docs)
     } 
 
-
 def get_all_rag(
-    current_user_id: str = Depends(get_current_user_token)
-    ):
+    current_user_id: str = Depends(get_current_user_token),
+    db_session: Session = Depends(get_db)
+):
+    # print("🔥 NEW get_all_rag CALLED")
+
     user_id = current_user_id
 
-    with SessionLocal() as session:
-        rags = session.query(Rag_Table).filter(Rag_Table.user_id == user_id).all()
-    
-    return [
-            {"rag_id": r.rag_id, "rag_name": r.rag_name, "model": r.model}
-            for r in rags
-        ]
+    rows = (
+        db_session.query(
+            Rag_Table.rag_id,
+            Rag_Table.rag_name,
+            Rag_Table.model,
+            func.coalesce(Rag_Access.role, "owner").label("role")
+        )
+        .outerjoin(
+            Rag_Access,
+            (Rag_Access.rag_id == Rag_Table.rag_id) &
+            (Rag_Access.user_id == user_id)
+        )
+        .filter(
+            (Rag_Table.user_id == user_id) |
+            (Rag_Access.user_id == user_id)
+        )
+        .distinct()
+        .all()
+    )
+
+    result = [
+        {
+            "rag_id": rag_id,
+            "rag_name": rag_name,
+            "model": model,
+            "role": role
+        }
+        for rag_id, rag_name, model, role in rows
+    ]
+
+    # print("RESULT:", result)
+    return result
 
 
 def delete_rag(rag_id: str,
-                current_user_id: str = Depends(get_current_user_token)
+                current_user_id: str = Depends(get_current_user_token),
+                db_session: Session = Depends(get_db)
             ):
     user_id = current_user_id
 
-    if not check_rag_owner(user_id, rag_id):
-        raise HTTPException(status_code=404, detail="RAG not found or does not belong to user")
+    if not check_rag_owner(user_id, rag_id, db_session ):
+        raise HTTPException(status_code=403, detail="RAG not found or does not belong to user")
     
     db_deleted, files_deleted, chroma_deleted = delete_rag_by_id(user_id, rag_id)
 
@@ -351,3 +398,88 @@ def delete_rag(rag_id: str,
 
     return 
       
+
+async def files_for_rag(
+    RAG_id: str,
+    current_user_id: str = Depends(get_current_user_token),
+    db_session: Session = Depends(get_db)
+):
+    user_id = current_user_id
+
+    user_role = get_user_role(user_id, RAG_id, db_session)
+
+    if not user_role:
+        raise HTTPException(status_code=403, detail="RAG does not belong to user")
+
+    rag_metadata = get_rag_json(RAG_id, db_session)
+
+    documents_raw = rag_metadata.get("documents")
+    if not documents_raw:
+        return []
+
+    # stored as JSON string
+    document_paths = json.loads(documents_raw)
+
+    # 🔥 return only file names
+    file_names = [os.path.basename(path) for path in document_paths]
+
+    return file_names
+
+def share_rag(rag_id: str,
+    target_user_id: str,
+    new_role: str,
+    db: Session = Depends(get_db),
+    current_user_id: str = Depends(get_current_user_token)
+    ):
+
+    user_id = current_user_id
+
+    valid_roles = ["editor", "viewer", "owner"]
+    if new_role not in valid_roles:
+        raise HTTPException(400, "Invalid role")
+    
+    #check if rag exists
+    if not rag_exists(rag_id, db):
+        raise HTTPException(status_code=404, detail="RAG not found")
+    
+    # check if user is owner and has privilege
+
+    if not check_rag_owner(user_id, rag_id, db):
+        raise HTTPException(status_code=403, detail="Only the owner can share this RAG")
+    
+    # check if target user exists
+    if not user_id_exists(target_user_id, db):
+        raise HTTPException(status_code=404, detail="Target User not found")
+    
+    #cant make new owner
+    if new_role == "owner" and target_user_id != user_id:
+        raise HTTPException(status_code=403, detail="Cannot make another user an owner")
+    
+    #cant share to yourself
+    if target_user_id == user_id:
+        raise HTTPException(400, "Cannot share a RAG with yourself")
+    
+    # target user already has this RAG
+
+    # find user record
+    existing_access = db.query(Rag_Access).filter(
+        Rag_Access.rag_id == rag_id,
+        Rag_Access.user_id == target_user_id
+    ).first()
+
+    if existing_access:
+        raise HTTPException(status_code=403, detail="Target User already a user on this RAG")
+        existing_access.role = new_role
+    
+    else:
+        new_access_record = Rag_Access(
+            rag_id = rag_id,
+            user_id = target_user_id,
+            role = new_role
+        )
+        db.add(new_access_record)
+    
+    db.commit()
+    return {"message": f"RAG shared with {target_user_id} as {new_role}"}
+
+    

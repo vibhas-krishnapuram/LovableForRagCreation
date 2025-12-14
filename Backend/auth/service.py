@@ -30,4 +30,4 @@ def login(request: LoginRequest):
         raise HTTPException(status_code=400, detail="Invalid Username or Password" )
     
     token = create_access_token({"user_id": user.user_id})
-    return {"access_token": token, "token_type": "bearer"}
+    return {"access_token": token, "token_type": "bearer", "username": user.username}
